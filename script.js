@@ -1,16 +1,78 @@
 // ==UserScript==
 // @name         Clarity Scanner Helper (Angular)
 // @namespace    http://tampermonkey.net/
-// @version      3.34
-// @description  Shows all rows, checks date + service, keeps cursor in the scan box, flags repeat scans
+// @version      4.0
+// @description  checks date + service, keeps cursor in the scan box, flags repeat scans, counts scans
 // @match        https://cohmis.clarityhs.com/*
 // @match        https://*.clarityhs.com/*
 // @grant        none
-// @run-at       document-idle
+// @run-at       document-start
 // ==/UserScript==
 
 (function () {
   'use strict';
+
+  // ---- network capture (installed at document-start so we see the app's own requests) ----
+  // The page fetches the day's attendance list as JSON; we keep the latest copy so the
+  // count, scan banners and repeat detection work on the whole day even though the table
+  // only draws 10 rows. Any JSON response containing 9-char hex IDs is a candidate.
+  const net = { rows: null, url: null, at: 0, seen: new Set() };
+  const UID_RE_G = /\b[0-9A-F]{9}\b/;
+  function extractRows(json) {
+    let best = [];
+    const walk = (v, depth) => {
+      if (!v || typeof v !== 'object' || depth > 6) return;
+      if (Array.isArray(v)) {
+        if (v.length > best.length && v.every(x => x && typeof x === 'object') &&
+            v.some(x => JSON.stringify(x).match(UID_RE_G))) best = v;
+        v.forEach(x => walk(x, depth + 1));
+      } else Object.values(v).forEach(x => walk(x, depth + 1));
+    };
+    walk(json, 0);
+    return best;
+  }
+  function noteResponse(url, text) {
+    try {
+      if (!text || !/^[\s]*[\[{]/.test(text)) return;
+      const base = String(url).split('?')[0];
+      const json = JSON.parse(text);
+      const rows = extractRows(json);
+      if (!net.seen.has(base)) {
+        net.seen.add(base);
+        console.log('ScannerHelper: JSON from', base, '→', rows.length, 'row-like records');
+      }
+      if (rows.length && (rows.length >= (net.rows?.length || 0) || base === net.url || Date.now() - net.at > 1500)) {
+        net.rows = rows; net.url = base; net.at = Date.now();
+      }
+    } catch {}
+  }
+  try {
+    const origOpen = XMLHttpRequest.prototype.open, origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function (m, u, ...rest) { this.__shUrl = String(u); return origOpen.call(this, m, u, ...rest); };
+    XMLHttpRequest.prototype.send = function (...a) {
+      this.addEventListener('load', () => {
+        try {
+          if (this.responseType === '' || this.responseType === 'text') noteResponse(this.__shUrl, this.responseText);
+          else if (this.responseType === 'json') noteResponse(this.__shUrl, JSON.stringify(this.response));
+        } catch {}
+      });
+      return origSend.apply(this, a);
+    };
+    const origFetch = window.fetch;
+    window.fetch = async function (input, init) {
+      const res = await origFetch.call(this, input, init);
+      try {
+        const url = typeof input === 'string' ? input : input.url;
+        res.clone().text().then(t => noteResponse(url, t)).catch(() => {});
+      } catch {}
+      return res;
+    };
+  } catch (e) { console.warn('ScannerHelper: could not install network capture', e); }
+
+  // Everything that touches the page waits for the DOM.
+  const whenReady = fn => (document.body ? fn() : document.addEventListener('DOMContentLoaded', fn, { once: true }));
+  whenReady(main);
+  function main() {
 
   // ---- services (names must match the Service dropdown exactly) -------------
   const SERVICES = [
@@ -414,17 +476,29 @@
   }
 
   // ---- 3. rows, repeat detection, scan feedback ----------------------------
+  function domRows() {
+    // Shape-agnostic: any element inside the table area whose own text holds a 9-char hex
+    // ID, taking the outermost such element per ID occurrence.
+    const area = document.querySelector('focus-datatable .table-wrapper, focus-datatable') || document;
+    const out = [];
+    for (const el of area.querySelectorAll('tr, [role="row"], li, focus-record-item, .focus-datatable-row, .record-row')) {
+      const m = el.textContent.match(UID_RE_G);
+      if (m && !out.some(r => r.el.contains(el) || el.contains(r.el))) {
+        const name = (el.textContent.match(/([A-Z][^\d,]{1,40},\s*[A-Za-z][^\d]{0,40}?)(?=\s{2,}|\s\d|$)/) || [])[1];
+        out.push({ el, uid: m[0], name: name ? name.trim() : null });
+      }
+    }
+    return out;
+  }
   function getRows() {
-    const el = document.querySelector('focus-passport-table');
-    if (!el || !window.ng) return [];
-    try {
-      const rows = val(ng.getComponent(el).rows);
-      return Array.isArray(rows) ? rows : [];
-    } catch { return []; }
+    // Prefer the day's full list from the network; the table itself only draws 10.
+    if (net.rows && net.rows.length) return net.rows;
+    return domRows();
   }
 
   // Pull a UID and a display name out of a row object without knowing its exact shape.
   function describe(row) {
+    if (row && row.el) return { uid: row.uid, name: row.name };
     let uid = null, name = null;
     const walk = (o, depth) => {
       if (!o || typeof o !== 'object' || depth > 3) return;
@@ -440,9 +514,7 @@
   }
 
   function rowElements() {
-    return document.querySelectorAll(
-      'focus-datatable tr, focus-datatable [role="row"], focus-datatable li.focus-datatable-card'
-    );
+    return domRows().map(r => r.el);
   }
 
   // Happy two-note ding via Web Audio (no files). Off by default because the page
@@ -485,7 +557,8 @@
     const serviceOk = (selectedService() || settings.service) === settings.service;
 
     // Re-seed (no announcements) when the day/service changes or the list shrinks/reloads.
-    if (context !== lastContext || rows.length < seenRowCount) {
+    // A real scan adds exactly one row; any other jump is a reload (new day, first load).
+    if (context !== lastContext || rows.length < seenRowCount || rows.length > seenRowCount + 1) {
       lastContext = context;
       armed = false;
       seenRowCount = rows.length;
@@ -552,7 +625,14 @@
     }
     return null;
   }
-  const pressEscape = () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  const KEYS = { Enter: 13, Escape: 27, Space: 32, Home: 36, End: 35, ArrowUp: 38, ArrowDown: 40 };
+  const key = (el, k) => {
+    const init = { key: k === 'Space' ? ' ' : k, code: k, keyCode: KEYS[k], which: KEYS[k], bubbles: true, cancelable: true };
+    el.dispatchEvent(new KeyboardEvent('keydown', init));
+    el.dispatchEvent(new KeyboardEvent('keyup', init));
+  };
+  const pressEscape = () => key(document.activeElement || document.body, 'Escape');
+  const norm = t => (t || '').replace(/\s+/g, ' ').trim();
 
   let fixingDate = false;
   async function fixDate() {
@@ -604,15 +684,34 @@
     if (fixingService || fixingDate) return;
     fixingService = true;
     lastServiceFix = Date.now();
+    const want = norm(settings.service);
+    const visibleOptions = () => [...document.querySelectorAll('.cdk-overlay-container mat-option, .cdk-overlay-container [role="option"]')];
+    const waitOptions = async ms => { const end = Date.now() + ms; while (Date.now() < end) { const o = visibleOptions(); if (o.length) return o; await sleep(50); } return []; };
     try {
-      const trigger = document.querySelector(SERVICE_FIELD + ' .mat-mdc-select-trigger, ' + SERVICE_FIELD + ' mat-select');
-      if (!trigger) return;
-      trigger.click();
-      if (!(await waitFor('.cdk-overlay-container mat-option'))) return;
-      const want = settings.service.replace(/\s+/g, ' ').trim();
-      const opt = [...document.querySelectorAll('.cdk-overlay-container mat-option')]
-        .find(o => o.textContent.replace(/\s+/g, ' ').trim() === want);
-      if (opt) opt.click(); else pressEscape();
+      const host = document.querySelector(SERVICE_FIELD + ' mat-select');
+      const trigger = document.querySelector(SERVICE_FIELD + ' .mat-mdc-select-trigger');
+      if (!host) { console.warn('ScannerHelper: service select not found'); return; }
+
+      // 1. open by clicking the real trigger element (the host ignores clicks)
+      (trigger || host).click();
+      let opts = await waitOptions(700);
+      // 2. open by keyboard
+      if (!opts.length) { host.focus(); key(host, 'Enter'); opts = await waitOptions(700); }
+      if (opts.length) {
+        const opt = opts.find(o => norm(o.textContent) === want);
+        if (opt) { opt.click(); console.log('ScannerHelper: service set via menu'); }
+        else { console.warn('ScannerHelper: option not found in menu:', want, opts.map(o => norm(o.textContent))); pressEscape(); }
+        return;
+      }
+      // 3. menu won't open: step through options with the arrow keys (Material changes the
+      //    value on a closed single-select)
+      host.focus();
+      key(host, 'Home'); await sleep(150);
+      for (let i = 0; i < 12; i++) {
+        if (norm(selectedService()) === want) { console.log('ScannerHelper: service set via arrow keys'); return; }
+        key(host, 'ArrowDown'); await sleep(150);
+      }
+      console.warn('ScannerHelper: could not change service; now showing', selectedService());
     } finally {
       await sleep(300);
       fixingService = false;
@@ -758,4 +857,5 @@
   document.addEventListener('focusout', updateStatus, true);
   setInterval(tick, POLL_MS);
   tick();
+  }
 })();
